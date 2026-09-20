@@ -1,0 +1,4 @@
+.venv/
+output/
+_trimmed_clip.wav
+_last_transcript.txt
