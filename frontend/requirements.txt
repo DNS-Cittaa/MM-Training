@@ -1,0 +1,9 @@
+# Additional deps for the web demo, on top of ../requirements.txt.
+# Fastest setup: reuse testing/.venv, which already has every
+# heavy ML dependency installed — just add these three on top:
+#
+#   testing/.venv/bin/pip install -r requirements.txt
+
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9

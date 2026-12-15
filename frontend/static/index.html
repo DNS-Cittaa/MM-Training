@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vocal Biomarker Analysis</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="page">
+    <header class="masthead">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect x="2"  y="13" width="3" height="6"  rx="1.5" />
+          <rect x="8"  y="8"  width="3" height="16" rx="1.5" />
+          <rect x="14" y="3"  width="3" height="26" rx="1.5" />
+          <rect x="20" y="9"  width="3" height="14" rx="1.5" />
+          <rect x="26" y="12" width="3" height="8"  rx="1.5" />
+        </svg>
+        <span class="brand-name">Vocal&nbsp;Biomarker&nbsp;Analysis</span>
+      </div>
+      <p class="tagline">Speak naturally for about a minute. We'll surface patterns in your voice and speech.</p>
+    </header>
+
+    <main>
+      <section id="capture-panel" class="panel">
+        <div class="mode-switch" role="tablist" aria-label="Voice input method">
+          <button class="mode-btn is-active" data-mode="record" role="tab" aria-selected="true">Record</button>
+          <button class="mode-btn" data-mode="upload" role="tab" aria-selected="false">Upload</button>
+        </div>
+
+        <div id="record-mode" class="mode-pane">
+          <canvas id="waveform" width="640" height="120" aria-label="Live voice waveform"></canvas>
+          <div class="record-row">
+            <button id="record-btn" class="btn btn-record" type="button">
+              <span class="rec-dot" aria-hidden="true"></span>
+              <span class="rec-label">Start recording</span>
+            </button>
+            <span id="record-timer" class="timer">00:00</span>
+          </div>
+          <p class="hint">Aim for 60–90 seconds of natural speech for the most reliable reading.</p>
+        </div>
+
+        <div id="upload-mode" class="mode-pane is-hidden">
+          <label for="file-input" class="dropzone" id="dropzone">
+            <svg class="dropzone-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 16V4M12 4l-4 4M12 4l4 4" />
+              <path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />
+            </svg>
+            <span class="dropzone-text">Drop an audio file here, or click to choose one</span>
+            <span class="dropzone-sub">MP3, WAV, M4A — ideally 60 seconds or more</span>
+          </label>
+          <input type="file" id="file-input" accept="audio/*" hidden />
+          <p id="file-name" class="file-name"></p>
+        </div>
+
+        <button id="analyze-btn" class="btn btn-accent" disabled type="button">Analyze my voice</button>
+        <p id="capture-error" class="error-text is-hidden"></p>
+      </section>
+
+      <section id="status-panel" class="panel is-hidden">
+        <div class="status-pulse" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </div>
+        <p id="status-text">Checking audio quality…</p>
+      </section>
+
+      <section id="results-panel" class="panel is-hidden"></section>
+    </main>
+
+    <footer class="disclaimer">
+      This tool provides a wellness screening signal only and is not a diagnostic or medical device.
+      If you are concerned about your mental health, please speak with a licensed professional.
+      If you are in crisis, contact your local emergency services or a crisis helpline immediately.
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
