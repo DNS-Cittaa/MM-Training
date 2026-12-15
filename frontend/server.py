@@ -79,18 +79,24 @@ WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
 # the whole server with no catchable Python exception).
 EMOTION2VEC_CLI = REPO_ROOT / "backend" / "models" / "non_semantic" / "_run_emotion2vec_cli.py"
 
-# Defaults OFF: spawning this subprocess from a server process that has
-# already run Whisper/Kintsugi/the liveness gate/sentiment inference
-# reliably kills the whole server with no catchable exception and no
-# crash report, reproduced repeatedly on this machine (macOS) even after
-# isolating it to a subprocess, switching to asyncio's own subprocess API,
-# and forcing single-threaded BLAS/OpenMP (OMP_NUM_THREADS=1) — none of
-# which fixed it. The model itself works correctly in a clean process
-# (confirmed standalone and from a clean uvicorn worker with none of the
-# other models loaded) — something about this specific combination of
-# already-hot native thread pools in this process is the trigger. Set
-# ENABLE_VOICE_TONE=true to re-enable once that's root-caused, or to try
-# it on a different OS (this may be macOS/Accelerate-specific).
+# Defaults OFF: this subprocess call reliably kills the whole server with
+# no catchable exception and no crash report, on this machine (macOS).
+# Ruled out so far: it isn't about spawning the subprocess itself (works
+# fine standalone, from a clean uvicorn worker, and even from THIS server
+# when called first, before any other model has run), isolating it to a
+# subprocess vs. in-process, subprocess.run() vs. asyncio's own subprocess
+# API, and single-threaded BLAS/OpenMP. Moving the call to run first (per
+# a live test) proved it isn't "crashes once run after other models" —
+# the crash just moves to whichever heavy model runs next afterward
+# (confirmed: with this call first, liveness/Kintsugi/Whisper all loaded
+# fine, then the next stage died at the same unexplained point). So
+# something this subprocess call does corrupts shared process state
+# (most likely a POSIX semaphore/resource_tracker collision between the
+# parent and the child, given the recurring "leaked semaphore" warning at
+# the exact moment of each crash) that then takes down whatever runs next
+# in this process, not something specific to emotion2vec's own model
+# code. Set ENABLE_VOICE_TONE=true to re-enable once that's root-caused,
+# or to try it on a different OS (this may be macOS-specific).
 ENABLE_VOICE_TONE = os.environ.get("ENABLE_VOICE_TONE", "false").lower() == "true"
 
 
@@ -136,6 +142,38 @@ async def analyze(audio: UploadFile = File(...)):
                 ).to_dict(),
                 status_code=400,
             )
+
+        # Deliberately run FIRST, before anything else in this process has
+        # touched Whisper/Kintsugi/the liveness gate/sentiment — testing
+        # whether the crash is order-dependent (only happens once those
+        # other models' native thread pools are already warm) rather than
+        # inherent to spawning this subprocess at all.
+        voice_tone_label = voice_tone_confidence = None
+        voice_tone_scores = None
+        if ENABLE_VOICE_TONE:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    str(EMOTION2VEC_CLI),
+                    str(wav_path),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=90)
+                if proc.returncode == 0 and stdout.strip():
+                    emotion_data = json.loads(stdout.decode().strip().splitlines()[-1])
+                    voice_tone_label = emotion_data.get("label")
+                    voice_tone_scores = emotion_data.get("scores")
+                    if voice_tone_label is not None:
+                        voice_tone_confidence = (voice_tone_scores or {}).get(voice_tone_label)
+                else:
+                    logger.warning(
+                        "emotion2vec subprocess failed (exit %s): %s",
+                        proc.returncode,
+                        stderr.decode(errors="replace")[-500:] if stderr else "",
+                    )
+            except Exception:
+                logger.exception("voice-tone (emotion2vec) subprocess failed")
 
         ingest_cfg = IngestGateConfig()
         try:
@@ -270,33 +308,6 @@ async def analyze(audio: UploadFile = File(...)):
                 positive_words = word_freq.top_positive(6)
         except Exception:
             logger.exception("transcript-based analysis failed")
-
-        voice_tone_label = voice_tone_confidence = None
-        voice_tone_scores = None
-        if ENABLE_VOICE_TONE:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    sys.executable,
-                    str(EMOTION2VEC_CLI),
-                    str(wav_path),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=90)
-                if proc.returncode == 0 and stdout.strip():
-                    emotion_data = json.loads(stdout.decode().strip().splitlines()[-1])
-                    voice_tone_label = emotion_data.get("label")
-                    voice_tone_scores = emotion_data.get("scores")
-                    if voice_tone_label is not None:
-                        voice_tone_confidence = (voice_tone_scores or {}).get(voice_tone_label)
-                else:
-                    logger.warning(
-                        "emotion2vec subprocess failed (exit %s): %s",
-                        proc.returncode,
-                        stderr.decode(errors="replace")[-500:] if stderr else "",
-                    )
-            except Exception:
-                logger.exception("voice-tone (emotion2vec) subprocess failed")
 
         report = build_report(
             duration_s=quality.duration_s,
