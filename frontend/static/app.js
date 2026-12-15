@@ -248,6 +248,57 @@
     return card;
   }
 
+  function buildQualityChecksStrip(qc) {
+    const badges = [];
+    if (qc.audio_authenticity_pct !== null && qc.audio_authenticity_pct !== undefined) {
+      badges.push(`Liveness check: ${qc.audio_authenticity_pct}% genuine`);
+    }
+    if (qc.detected_language) {
+      const pct = qc.detected_language_confidence !== null && qc.detected_language_confidence !== undefined
+        ? ` (${Math.round(qc.detected_language_confidence * 100)}%)`
+        : "";
+      badges.push(`Detected language: ${qc.detected_language}${pct}`);
+    }
+    if (qc.content_type_label) {
+      const pct = qc.content_type_confidence !== null && qc.content_type_confidence !== undefined
+        ? ` (${Math.round(qc.content_type_confidence * 100)}%)`
+        : "";
+      badges.push(`Content type: ${qc.content_type_label}${pct}`);
+    }
+    if (!badges.length) return null;
+    const strip = el("div", "quality-checks-strip");
+    badges.forEach((text) => strip.appendChild(el("span", "quality-badge", text)));
+    return strip;
+  }
+
+  function buildVoiceToneCard(voiceTone) {
+    const card = el("div", "voice-tone-card");
+    const header = el("div", "voice-tone-header");
+    header.appendChild(el("span", "clinical-label", "Voice Tone"));
+    header.appendChild(el("span", "voice-tone-label", voiceTone.label));
+    card.appendChild(header);
+
+    if (voiceTone.top_scores && voiceTone.top_scores.length) {
+      const bars = el("div", "voice-tone-bars");
+      voiceTone.top_scores.forEach(([label, score]) => {
+        const row = el("div", "voice-tone-bar-row");
+        row.appendChild(el("span", "voice-tone-bar-label", label));
+        const track = el("div", "voice-tone-bar-track");
+        const fill = el("div", "voice-tone-bar-fill");
+        fill.style.width = `${Math.round(score * 100)}%`;
+        track.appendChild(fill);
+        row.appendChild(track);
+        row.appendChild(el("span", "voice-tone-bar-pct", `${Math.round(score * 100)}%`));
+        bars.appendChild(row);
+      });
+      card.appendChild(bars);
+    }
+    card.appendChild(
+      el("p", "clinical-meta", "Independent read from your voice's tone, separate from what you said")
+    );
+    return card;
+  }
+
   function formatSessionLine(session) {
     const date = new Date(session.analyzed_at);
     const dateStr = date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
@@ -406,6 +457,11 @@
       resultsPanel.appendChild(el("p", "result-meta", formatSessionLine(data.session)));
     }
 
+    if (data.quality_checks) {
+      const strip = buildQualityChecksStrip(data.quality_checks);
+      if (strip) resultsPanel.appendChild(strip);
+    }
+
     const clinical = data.clinical || {};
     const clinicalKeys = Object.keys(clinical);
     if (clinicalKeys.length) {
@@ -417,6 +473,10 @@
       resultsPanel.appendChild(
         el("p", "section-caption", "Acoustic estimates derived from voice features · not a clinical diagnosis")
       );
+    }
+
+    if (data.voice_tone) {
+      resultsPanel.appendChild(buildVoiceToneCard(data.voice_tone));
     }
 
     const indicators = data.indicators || {};

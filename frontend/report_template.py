@@ -72,6 +72,31 @@ class SessionInfo:
 
 
 @dataclass
+class QualityChecks:
+    """Pass/fail-adjacent signals the pipeline already computes as part
+    of the ingest/liveness gates, surfaced here as transparency rather
+    than silently discarded once the gate itself passes."""
+
+    audio_authenticity_pct: int | None  # 100 = confidently genuine/live audio
+    detected_language: str | None  # plain-language name, e.g. "English"
+    detected_language_confidence: float | None  # 0-1
+    content_type_label: str | None  # e.g. "Speech"
+    content_type_confidence: float | None  # 0-1
+
+
+@dataclass
+class VoiceToneCard:
+    """emotion2vec's own native emotion classifier — a second, independent
+    read of emotional tone from the raw voice signal itself, separate
+    from the transcript-sentiment-derived 'Emotional Valence' indicator.
+    Real model output, not a heuristic formula."""
+
+    label: str
+    confidence: float  # 0-1, the model's own top-class score
+    top_scores: list[tuple[str, float]]  # up to 3, (label, 0-1 score)
+
+
+@dataclass
 class ClinicalCard:
     key: str  # "depression", "anxiety"
     label: str
@@ -128,9 +153,11 @@ class ReportTemplate:
     reason: str | None = None
 
     session: SessionInfo | None = None
+    quality_checks: QualityChecks | None = None
     overall_score: int | None = None  # 0-100 composite, illustrative
     summary: str | None = None
     clinical: list[ClinicalCard] = field(default_factory=list)
+    voice_tone: VoiceToneCard | None = None
     indicators: list[IndicatorCard] = field(default_factory=list)
     radar: list[RadarPoint] = field(default_factory=list)
     acoustic_features: list[AcousticFeature] = field(default_factory=list)
@@ -157,6 +184,17 @@ class ReportTemplate:
             if self.session
             else None
         )
+        out["quality_checks"] = (
+            {
+                "audio_authenticity_pct": self.quality_checks.audio_authenticity_pct,
+                "detected_language": self.quality_checks.detected_language,
+                "detected_language_confidence": self.quality_checks.detected_language_confidence,
+                "content_type_label": self.quality_checks.content_type_label,
+                "content_type_confidence": self.quality_checks.content_type_confidence,
+            }
+            if self.quality_checks
+            else None
+        )
         out["overall_score"] = self.overall_score
         out["summary"] = self.summary
         out["clinical"] = {
@@ -171,6 +209,15 @@ class ReportTemplate:
             }
             for card in self.clinical
         }
+        out["voice_tone"] = (
+            {
+                "label": self.voice_tone.label,
+                "confidence": self.voice_tone.confidence,
+                "top_scores": self.voice_tone.top_scores,
+            }
+            if self.voice_tone
+            else None
+        )
         out["indicators"] = {
             card.key: {"label": card.label, "value_pct": card.value_pct, "tone": card.tone}
             for card in self.indicators
@@ -217,6 +264,17 @@ def _tone_for_pct(pct: float, invert: bool = False) -> str:
     return "high"
 
 
+def _clean_emotion_label(label: str) -> str:
+    """emotion2vec's native labels are "<chinese>/<english>" pairs (e.g.
+    "生气/angry") plus a bare "<unk>" catch-all — keep only the English
+    half, or a plain-language stand-in for the catch-all."""
+    if label in ("<unk>", "other", "其他/other"):
+        return "Unclear"
+    if "/" in label:
+        label = label.rsplit("/", 1)[-1]
+    return label.title()
+
+
 def _audio_quality_label(estimated_snr_db: float) -> str:
     if estimated_snr_db >= 20:
         return "Clear audio"
@@ -242,6 +300,7 @@ def _build_summary(
     emotional_valence_pct: int | None,
     language_patterns: LanguagePatterns | None,
     pace_feature_label: str | None,
+    voice_tone: VoiceToneCard | None = None,
 ) -> str:
     clauses = []
     if depression:
@@ -257,6 +316,11 @@ def _build_summary(
 
     body = clauses[0] if len(clauses) == 1 else ", ".join(clauses[:-1]) + ", and " + clauses[-1]
     sentences = [f"Based on this recording, {body}."]
+
+    if voice_tone is not None:
+        sentences.append(
+            f"Independently, the way you sounded — separate from what you said — read as {voice_tone.label.lower()}."
+        )
 
     if language_patterns and not language_patterns.is_empty():
         if language_patterns.negative_words and language_patterns.positive_words:
@@ -342,6 +406,23 @@ def build_report(
     speech_used_s: float | None,
     negative_words: list[tuple[str, int]],
     positive_words: list[tuple[str, int]],
+    audio_authenticity_pct: int | None = None,
+    detected_language: str | None = None,
+    detected_language_confidence: float | None = None,
+    content_type_label: str | None = None,
+    content_type_confidence: float | None = None,
+    response_latency_s: float | None = None,
+    speech_to_pause_ratio: float | None = None,
+    hnr_db: float | None = None,
+    formant_f1_hz: float | None = None,
+    formant_f2_hz: float | None = None,
+    formant_f3_hz: float | None = None,
+    loudness_dynamic_range: float | None = None,
+    spectral_slope_low: float | None = None,
+    spectral_slope_mid: float | None = None,
+    voice_tone_label: str | None = None,
+    voice_tone_confidence: float | None = None,
+    voice_tone_scores: dict[str, float] | None = None,
 ) -> ReportTemplate:
     """Assemble a ReportTemplate from the raw values each pipeline stage
     produced. Every argument is optional/nullable because any given
@@ -437,8 +518,35 @@ def build_report(
     _add("spectral_centroid", "Spectral Centroid", spectral_centroid_hz, "{:.0f} Hz")
     _add("zero_cross_rate", "Zero Cross Rate", zero_crossing_rate, "{:.3f}")
     _add("speech_used", "Speech Used", speech_used_s, "{:.1f}s")
+    _add("response_latency", "Response Latency", response_latency_s, "{:.2f}s")
+    if speech_to_pause_ratio is not None and speech_to_pause_ratio != float("inf"):
+        _add("speech_to_pause_ratio", "Speech:Pause Ratio", speech_to_pause_ratio, "{:.1f}:1")
+    _add("hnr", "Harmonics-to-Noise", hnr_db, "{:.1f} dB")
+    _add("formant_f1", "Formant F1", formant_f1_hz, "{:.0f} Hz")
+    _add("formant_f2", "Formant F2", formant_f2_hz, "{:.0f} Hz")
+    _add("formant_f3", "Formant F3", formant_f3_hz, "{:.0f} Hz")
+    _add("loudness_range", "Loudness Dynamic Range", loudness_dynamic_range, "{:.2f}")
+    _add("spectral_slope_low", "Spectral Slope (0-500Hz)", spectral_slope_low, "{:.2f}")
+    _add("spectral_slope_mid", "Spectral Slope (500-1500Hz)", spectral_slope_mid, "{:.2f}")
 
     language_patterns = LanguagePatterns(negative_words=negative_words, positive_words=positive_words)
+
+    quality_checks = QualityChecks(
+        audio_authenticity_pct=audio_authenticity_pct,
+        detected_language=detected_language,
+        detected_language_confidence=round(detected_language_confidence, 2) if detected_language_confidence is not None else None,
+        content_type_label=content_type_label.title() if content_type_label else None,
+        content_type_confidence=round(content_type_confidence, 2) if content_type_confidence is not None else None,
+    )
+
+    voice_tone = None
+    if voice_tone_label is not None and voice_tone_confidence is not None:
+        top_scores = sorted((voice_tone_scores or {}).items(), key=lambda kv: kv[1], reverse=True)[:3]
+        voice_tone = VoiceToneCard(
+            label=_clean_emotion_label(voice_tone_label),
+            confidence=round(voice_tone_confidence, 2),
+            top_scores=[(_clean_emotion_label(label), round(score, 2)) for label, score in top_scores],
+        )
 
     # --- overall composite score (illustrative) ---
     depression_component = (2 - (depression_level or 0)) / 2 * 100
@@ -461,12 +569,15 @@ def build_report(
             audio_quality_label=_audio_quality_label(estimated_snr_db),
             audio_quality_score=audio_quality_score,
         ),
+        quality_checks=quality_checks,
         overall_score=overall_score,
         summary=_build_summary(
             depression_card, anxiety_card, emotional_valence_pct, language_patterns,
             pace_feature_label="High" if pace_scaled_pct > 80 else "Low" if pace_scaled_pct < 20 else "Typical",
+            voice_tone=voice_tone,
         ),
         clinical=clinical,
+        voice_tone=voice_tone,
         indicators=indicators,
         radar=radar,
         acoustic_features=acoustic_features,

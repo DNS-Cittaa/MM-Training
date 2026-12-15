@@ -24,6 +24,8 @@ Then open http://127.0.0.1:8000
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 import subprocess
@@ -31,6 +33,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import whisper
 from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -70,6 +73,25 @@ app = FastAPI(title="Vocal Biomarker Analysis (internal demo)")
 # default (see backend/models/common/config.py:SemanticConfig) - chosen here so
 # the demo UI stays responsive. Override with the WHISPER_MODEL env var.
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
+
+# Run in its own process - see _run_emotion2vec_cli.py's docstring for why
+# (running it in-process alongside the other already-loaded models crashes
+# the whole server with no catchable Python exception).
+EMOTION2VEC_CLI = REPO_ROOT / "backend" / "models" / "non_semantic" / "_run_emotion2vec_cli.py"
+
+# Defaults OFF: spawning this subprocess from a server process that has
+# already run Whisper/Kintsugi/the liveness gate/sentiment inference
+# reliably kills the whole server with no catchable exception and no
+# crash report, reproduced repeatedly on this machine (macOS) even after
+# isolating it to a subprocess, switching to asyncio's own subprocess API,
+# and forcing single-threaded BLAS/OpenMP (OMP_NUM_THREADS=1) — none of
+# which fixed it. The model itself works correctly in a clean process
+# (confirmed standalone and from a clean uvicorn worker with none of the
+# other models loaded) — something about this specific combination of
+# already-hot native thread pools in this process is the trigger. Set
+# ENABLE_VOICE_TONE=true to re-enable once that's root-caused, or to try
+# it on a different OS (this may be macOS/Accelerate-specific).
+ENABLE_VOICE_TONE = os.environ.get("ENABLE_VOICE_TONE", "false").lower() == "true"
 
 
 def _bucket(value: float, low: float, high: float) -> str:
@@ -146,6 +168,12 @@ async def analyze(audio: UploadFile = File(...)):
                 ).to_dict()
             )
 
+        audio_authenticity_pct = (
+            round((1 - liveness.spoof_probability) * 100)
+            if liveness is not None and liveness.spoof_probability is not None
+            else None
+        )
+
         measurement_confidence = quality_derived_confidence(quality, ingest_cfg.min_duration_s)
 
         depression_level = anxiety_level = None
@@ -177,6 +205,11 @@ async def analyze(audio: UploadFile = File(...)):
         jitter_pct = shimmer_db = None
         pitch_mean_hz = pitch_stddev_hz = pitch_min_hz = pitch_max_hz = None
         spectral_centroid_hz = zero_crossing_rate = None
+        response_latency_s = speech_to_pause_ratio = None
+        hnr_db = None
+        formant_f1_hz = formant_f2_hz = formant_f3_hz = None
+        loudness_dynamic_range = None
+        spectral_slope_low = spectral_slope_mid = None
         try:
             speech_mask = compute_vad_speech_mask(samples, sr, ingest_cfg.vad_frame_ms, ingest_cfg.vad_aggressiveness)
             features = extract_acoustic_features(samples, sr, speech_mask, ingest_cfg.vad_frame_ms, AcousticFeatureConfig())
@@ -192,6 +225,17 @@ async def analyze(audio: UploadFile = File(...)):
             num_pauses = features.num_pauses
             mean_pause_duration_s = features.mean_pause_duration_s
             speech_used_s = quality.duration_s * features.speech_ratio
+            response_latency_s = features.response_latency_s
+            if response_latency_s is not None and response_latency_s != response_latency_s:  # NaN guard
+                response_latency_s = None
+            speech_to_pause_ratio = features.speech_to_pause_ratio
+            hnr_db = features.features.get("HNRdBACF_sma3nz_amean")
+            formant_f1_hz = features.features.get("F1frequency_sma3nz_amean")
+            formant_f2_hz = features.features.get("F2frequency_sma3nz_amean")
+            formant_f3_hz = features.features.get("F3frequency_sma3nz_amean")
+            loudness_dynamic_range = features.features.get("loudness_sma3_stddevNorm")
+            spectral_slope_low = features.features.get("slopeV0-500_sma3nz_amean")
+            spectral_slope_mid = features.features.get("slopeV500-1500_sma3nz_amean")
 
             pitch_stats = extract_pitch_stats(samples, sr)
             pitch_mean_hz, pitch_stddev_hz = pitch_stats.mean_hz, pitch_stats.stddev_hz
@@ -203,11 +247,15 @@ async def analyze(audio: UploadFile = File(...)):
         except Exception:
             logger.exception("acoustic metric extraction failed")
 
+        detected_language = detected_language_confidence = None
         emotional_tone_label = emotional_tone_confidence = None
         negative_words: list = []
         positive_words: list = []
         try:
             lang = detect_language(samples, sr, LanguageIdConfig(), WHISPER_MODEL)
+            if lang.language_code:
+                detected_language = whisper.tokenizer.LANGUAGES.get(lang.language_code, lang.language_code).title()
+                detected_language_confidence = lang.confidence
             transcript = transcribe(samples, lang.language_code, WHISPER_MODEL)
             if transcript and transcript.text.strip():
                 transcript_text = transcript.text
@@ -222,6 +270,33 @@ async def analyze(audio: UploadFile = File(...)):
                 positive_words = word_freq.top_positive(6)
         except Exception:
             logger.exception("transcript-based analysis failed")
+
+        voice_tone_label = voice_tone_confidence = None
+        voice_tone_scores = None
+        if ENABLE_VOICE_TONE:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    str(EMOTION2VEC_CLI),
+                    str(wav_path),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=90)
+                if proc.returncode == 0 and stdout.strip():
+                    emotion_data = json.loads(stdout.decode().strip().splitlines()[-1])
+                    voice_tone_label = emotion_data.get("label")
+                    voice_tone_scores = emotion_data.get("scores")
+                    if voice_tone_label is not None:
+                        voice_tone_confidence = (voice_tone_scores or {}).get(voice_tone_label)
+                else:
+                    logger.warning(
+                        "emotion2vec subprocess failed (exit %s): %s",
+                        proc.returncode,
+                        stderr.decode(errors="replace")[-500:] if stderr else "",
+                    )
+            except Exception:
+                logger.exception("voice-tone (emotion2vec) subprocess failed")
 
         report = build_report(
             duration_s=quality.duration_s,
@@ -251,6 +326,23 @@ async def analyze(audio: UploadFile = File(...)):
             speech_used_s=speech_used_s,
             negative_words=negative_words,
             positive_words=positive_words,
+            audio_authenticity_pct=audio_authenticity_pct,
+            detected_language=detected_language,
+            detected_language_confidence=detected_language_confidence,
+            content_type_label=quality.speech_content_label,
+            content_type_confidence=quality.speech_content_confidence,
+            response_latency_s=response_latency_s,
+            speech_to_pause_ratio=speech_to_pause_ratio,
+            hnr_db=hnr_db,
+            formant_f1_hz=formant_f1_hz,
+            formant_f2_hz=formant_f2_hz,
+            formant_f3_hz=formant_f3_hz,
+            loudness_dynamic_range=loudness_dynamic_range,
+            spectral_slope_low=spectral_slope_low,
+            spectral_slope_mid=spectral_slope_mid,
+            voice_tone_label=voice_tone_label,
+            voice_tone_confidence=voice_tone_confidence,
+            voice_tone_scores=voice_tone_scores,
         )
         return JSONResponse(report.to_dict())
 
